@@ -2,8 +2,9 @@
 //! and populates caches/metadata for downstream consumers.
 
 use std::{
+    fs::File,
     io::{self, BufRead, Cursor, ErrorKind, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -27,7 +28,7 @@ use crate::{
         metadata::{EntryMeta, MetaAttached},
         object::types::ObjectType,
         pack::{
-            DEFAULT_TMP_DIR, Pack,
+            DEFAULT_TMP_DIR, Pack, PackStats, PackStatsOptions,
             cache::{_Cache, Caches},
             cache_object::{CacheObject, CacheObjectInfo, MemSizeRecorder},
             channel_reader::StreamBufReader,
@@ -40,6 +41,29 @@ use crate::{
     utils::CountingReader,
     zstdelta,
 };
+
+#[derive(Default)]
+struct AtomicPackStats {
+    total: AtomicUsize,
+    commits: AtomicUsize,
+    trees: AtomicUsize,
+    blobs: AtomicUsize,
+    tags: AtomicUsize,
+    deltas: AtomicUsize,
+}
+
+impl AtomicPackStats {
+    fn snapshot(&self) -> PackStats {
+        PackStats {
+            total: self.total.load(Ordering::Relaxed),
+            commits: self.commits.load(Ordering::Relaxed),
+            trees: self.trees.load(Ordering::Relaxed),
+            blobs: self.blobs.load(Ordering::Relaxed),
+            tags: self.tags.load(Ordering::Relaxed),
+            deltas: self.deltas.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// A reader that counts bytes read and computes CRC32 checksum.
 /// which is used to verify the integrity of decompressed data.
@@ -127,6 +151,65 @@ impl Pack {
             cache_objs_mem: Arc::new(AtomicUsize::default()),
             clean_tmp,
         }
+    }
+
+    /// Decodes a pack file and returns object type statistics.
+    pub fn decode_stats_from_path(path: impl AsRef<Path>) -> Result<PackStats, GitError> {
+        Self::decode_stats_from_path_with_options(path, PackStatsOptions::default())
+    }
+
+    /// Decodes a pack file and returns object type statistics using explicit options.
+    pub fn decode_stats_from_path_with_options(
+        path: impl AsRef<Path>,
+        options: PackStatsOptions,
+    ) -> Result<PackStats, GitError> {
+        if options.thread_num == Some(0) {
+            return Err(GitError::InvalidArgument(
+                "thread_num must be greater than 0".to_string(),
+            ));
+        }
+
+        let file = File::open(path)?;
+        let mut reader = io::BufReader::new(file);
+        let mut pack = Pack::new(
+            options.thread_num,
+            options.mem_limit,
+            options.temp_path,
+            options.clean_tmp,
+        );
+
+        let stats = Arc::new(AtomicPackStats::default());
+        let stats_for_callback = Arc::clone(&stats);
+
+        pack.decode(
+            &mut reader,
+            move |entry| {
+                stats_for_callback.total.fetch_add(1, Ordering::Relaxed);
+
+                match entry.inner.obj_type {
+                    ObjectType::Commit => {
+                        stats_for_callback.commits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ObjectType::Tree => {
+                        stats_for_callback.trees.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ObjectType::Blob => {
+                        stats_for_callback.blobs.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ObjectType::Tag => {
+                        stats_for_callback.tags.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+
+                if entry.meta.is_delta == Some(true) {
+                    stats_for_callback.deltas.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            None::<fn(ObjectHash)>,
+        )?;
+
+        Ok(stats.snapshot())
     }
 
     /// Checks and reads the header of a Git pack file.
@@ -810,7 +893,7 @@ mod tests {
 
     use crate::{
         hash::{HashKind, ObjectHash, set_hash_kind_for_test},
-        internal::pack::{Pack, tests::init_logger},
+        internal::pack::{Pack, PackStatsOptions, tests::init_logger},
     };
 
     #[tokio::test]
@@ -880,6 +963,90 @@ mod tests {
     fn test_pack_decode_without_delta() {
         run_decode_no_delta("tests/data/packs/small-sha1.pack", HashKind::Sha1);
         run_decode_no_delta("tests/data/packs/small-sha256.pack", HashKind::Sha256);
+    }
+
+    #[test]
+    fn test_decode_stats_from_small_sha1_pack() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let mut source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        source.push("tests/data/packs/small-sha1.pack");
+
+        let stats = Pack::decode_stats_from_path(source).unwrap();
+
+        assert_eq!(stats.total, 19);
+        assert_eq!(stats.commits, 2);
+        assert_eq!(stats.trees, 2);
+        assert_eq!(stats.blobs, 15);
+        assert_eq!(stats.tags, 0);
+        assert_eq!(stats.deltas, 0);
+    }
+
+    #[test]
+    fn test_decode_stats_from_small_sha256_pack() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha256);
+        let mut source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        source.push("tests/data/packs/small-sha256.pack");
+
+        let stats = Pack::decode_stats_from_path(source).unwrap();
+
+        assert_eq!(stats.total, 19);
+        assert_eq!(stats.commits, 2);
+        assert_eq!(stats.trees, 2);
+        assert_eq!(stats.blobs, 15);
+        assert_eq!(stats.tags, 0);
+        assert_eq!(stats.deltas, 0);
+    }
+
+    #[test]
+    fn test_decode_stats_counts_delta_entries() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let mut source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        source.push("tests/data/packs/encode-test-sha1.pack");
+
+        let stats = Pack::decode_stats_from_path(source).unwrap();
+
+        assert_eq!(stats.total, 5030);
+        assert_eq!(stats.commits, 10);
+        assert_eq!(stats.trees, 20);
+        assert_eq!(stats.blobs, 5000);
+        assert_eq!(stats.tags, 0);
+        assert_eq!(stats.deltas, 4489);
+    }
+
+    #[test]
+    fn test_decode_stats_missing_file_returns_error() {
+        let mut source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        source.push("tests/data/packs/missing.pack");
+
+        assert!(Pack::decode_stats_from_path(source).is_err());
+    }
+
+    #[test]
+    fn test_decode_stats_empty_file_returns_error() {
+        let empty_pack = tempfile::NamedTempFile::new().unwrap();
+
+        assert!(Pack::decode_stats_from_path(empty_pack.path()).is_err());
+    }
+
+    #[test]
+    fn test_decode_stats_non_pack_file_returns_error() {
+        let mut invalid_pack = tempfile::NamedTempFile::new().unwrap();
+        invalid_pack.write_all(b"not a pack file").unwrap();
+
+        assert!(Pack::decode_stats_from_path(invalid_pack.path()).is_err());
+    }
+
+    #[test]
+    fn test_decode_stats_zero_thread_option_returns_error() {
+        let mut source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        source.push("tests/data/packs/small-sha1.pack");
+
+        let options = PackStatsOptions {
+            thread_num: Some(0),
+            ..Default::default()
+        };
+
+        assert!(Pack::decode_stats_from_path_with_options(source, options).is_err());
     }
 
     /// Helper function to run decode tests with delta objects
